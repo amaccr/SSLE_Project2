@@ -1,0 +1,5 @@
+# Generated secrets and keys, never committed
+config/secrets-*.env
+config/keys-*/
+__pycache__/
+.playwright-mcp/

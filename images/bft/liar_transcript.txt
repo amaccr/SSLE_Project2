@@ -1,0 +1,33 @@
+### BEFORE (2026-12-29 23:12:27): 4 honest replicas
+$ limit_client.py get boiler-1 --show
+  replicas [0, 1, 2, 3]: {"limit":80.0,"ok":true,"sensor":"boiler-1"}
+ACCEPTED: {"limit": 80.0, "ok": true, "sensor": "boiler-1"}
+
+$ limit_client.py get boiler-1 --repeat 300
+300 operations, 0 without agreement; latency ms: median 17.6, p95 24.3, max 30.5
+ACCEPTED: {"limit": 80.0, "ok": true, "sensor": "boiler-1"}
+
+### DURING (2026-12-29 23:13:07): replica 3 (bft-04) lies
+replica 3: lie
+$ limit_client.py get boiler-1 --trust 3
+WITHOUT BFT, believing replica 3 alone: {"limit": 999, "ok": true, "sensor": "boiler-1"}
+
+$ limit_client.py get boiler-1 --show
+  replicas [0, 1, 2]: {"limit":80.0,"ok":true,"sensor":"boiler-1"}
+  replicas [3]: {"limit":999,"ok":true,"sensor":"boiler-1"}
+ACCEPTED: {"limit": 80.0, "ok": true, "sensor": "boiler-1"}
+
+$ limit_client.py get boiler-1 --repeat 450
+450 operations, 0 without agreement; latency ms: median 18.9, p95 25.8, max 34.3
+ACCEPTED: {"limit": 80.0, "ok": true, "sensor": "boiler-1"}
+
+### AFTER (2026-12-29 23:14:06): replica 3 honest again
+all replicas honest
+$ limit_client.py get boiler-1 --show
+  replicas [0, 1, 2, 3]: {"limit":80.0,"ok":true,"sensor":"boiler-1"}
+ACCEPTED: {"limit": 80.0, "ok": true, "sensor": "boiler-1"}
+
+$ limit_client.py get boiler-1 --repeat 300
+300 operations, 0 without agreement; latency ms: median 17.2, p95 23.6, max 43.6
+ACCEPTED: {"limit": 80.0, "ok": true, "sensor": "boiler-1"}
+
