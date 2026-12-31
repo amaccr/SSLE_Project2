@@ -51,6 +51,37 @@ api-03/04 at .23/.24). Verified gen 2 healthy and serving nothing, gen 1 undisru
 pending cutover. Gotcha fixed: the image enables the unit, so a new container fail-loops `ssle-api` at
 boot (no env yet) and hits systemd's start limit; the rotator `reset-failed`s before starting.
 
+### Rotator — cutover + teardown (`rotate.sh cutover` / `teardown`, done 31 Dec)
+`cutover` makes `instances.conf` list only the staged generation as the live APIs (the old lines are
+removed and a dated comment records them), then `build.sh rewire opo` regenerates the whole control plane
+from it: nginx is **gracefully reloaded** (in-flight requests finish on the old workers while new ones go
+to the staged pair, so ~no failures), Prometheus targets, firewall and Wazuh agents all follow. `teardown`
+evicts the old role's DB sessions with `pg_terminate_backend` **and** drops the role (a drop alone does not
+disconnect a live session), then stops the old containers — never deletes them — tagging each
+`user.mtd_retired`.
+
+Result (opo, 31 Dec): generation 1 (api-01/02, role `api`) → generation 2 (api-03/04, role `api_g2`).
+All three footholds died while `/health` stayed up:
+
+| Foothold | After rotation |
+|---|---|
+| 1 — shell on api-01 | containers STOPPED (kept as evidence) |
+| 2 — stolen DB role + password | DEAD — db-01 rejects user `api` (role dropped; and firewall-cut at cutover, since gen-1 IPs left instances.conf) |
+| 3 — cookie forged with gen-1 `SECRET_KEY` | `/readings` → 401 (gen 2 signs with a new key) |
+| service `/health` | UP throughout, served by gen 2 |
+
+Operators simply log in again (new `SECRET_KEY`) and get a working gen-2 session. Monitoring continuity
+confirmed: fresh Wazuh agents active on api-03/04, Prometheus scrapes them, and BFT (fault 1) still works
+through a gen-2 relay (operator read of boiler-1 = 80, all four replicas, accepted). Evidence:
+`images/mtd/rotation_footholds_killed.txt`. **This completes the minimal MTD (manual rotation).**
+
+Two honest points for the report:
+- Foothold 2 dies in two independent ways (firewall path removed at cutover, role dropped at teardown):
+  defence in depth, but it means the *role drop* alone isn't what the live test exercises — worth stating.
+- A VM reboot leaves the retired (stopped) gen-1 containers around; they are evidence, not clutter, but
+  the "never reuse numbers" audit trail lives in an `instances.conf` comment, which is weaker than a real
+  status column (the Option B we deferred).
+
 ## Threat model (recap from the plan)
 The attacker controls bob's password, a shell on an API with all its secrets, and the outside network.
 They do **not** control the VM, Incus, the rotator, `db-01` or the build image. `/report` stays

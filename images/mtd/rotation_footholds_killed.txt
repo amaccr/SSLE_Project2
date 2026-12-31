@@ -1,0 +1,14 @@
+# Step 2 (manual rotation) -- all three footholds killed, service stayed up. opo, 2026-12-31T03:35:59Z
+Rotation: generation 1 (api-01/api-02, role api) -> generation 2 (api-03/api-04, role api_g2).
+Driver: scripts/rotate.sh up -> cutover -> teardown.
+
+Foothold 1 (shell on api-01):          api-01/api-02 STOPPED after teardown (kept as evidence).
+Foothold 2 (stolen DB role+password):  DEAD -- db-01 rejects user "api" (role dropped; also firewall-cut
+                                       at cutover, since gen-1 IPs left instances.conf).
+Foothold 3 (cookie forged w/ gen-1 SECRET_KEY): /readings -> HTTP 401 (gen 2 signs with a new key).
+Service /health throughout:            UP (served by gen 2).
+Operators: must log in again (new SECRET_KEY); a fresh login returns a working gen-2 session.
+
+Stolen gen-1 secrets now worthless:
+  DB_PASSWORD (gen1) = 1caf57cd42accb4e63d41af381ae9a55   -> role api no longer exists
+  SECRET_KEY  (gen1) = f84f2a2a7a4122b0966f7d05ee69683e34813c5534f5e8da318eb63e440e5f2a -> not the signing key anymore

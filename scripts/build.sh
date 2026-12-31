@@ -1165,6 +1165,23 @@ site() {
     [ -z "$(bft_instances "$name")" ] || operator_client "$name"
 }
 
+# rewire_site <site>: re-apply ONLY the control plane from instances.conf -- firewall, nginx (a graceful
+# reload), Prometheus targets, mgmt ACLs and Wazuh agents -- WITHOUT re-provisioning db/apis/bft, which
+# would overwrite a rotated generation's per-generation secrets. Used by the MTD rotator at cutover, so a
+# generation swap stays consistent everywhere from the one source of truth.
+rewire_site() {
+    local name=$1 region prefix public domain inst
+    read -r region prefix public _ < <(site_info "$name") || return 1
+    domain=$name.$region.ssle
+    ensure_acls "$name"
+    inst=$(awk -v s="$name" '$1 == s && $3 == "lb" { print $2 }' "$INSTANCES_CONF")
+    [ -z "$inst" ] || provision_lb "$name" "$inst" "$name" "$domain" "$public"
+    register_prom_targets "$name"
+    ensure_mgmt_acls
+    ensure_site_agents "$name"
+    echo "rewire $name: control plane re-applied from instances.conf"
+}
+
 # Project 1's lab (core, avr, lis) is submitted work: this script only reads its addresses to generate the
 # shared firewall rules. Rebuilding it from here needs an explicit ALLOW_P1=1.
 guard_p1() {
@@ -1183,7 +1200,10 @@ case "${1:-}" in
     acls)  [ -n "${2:-}" ] || { echo "usage: $0 acls <site>" >&2; exit 1; }
            case $2 in avr|lis) guard_p1 "$2" ;; esac
            ensure_acls "$2" ;;                  # re-apply a site's firewall from instances.conf (rotator)
+    rewire) [ -n "${2:-}" ] || { echo "usage: $0 rewire <site>" >&2; exit 1; }
+           case $2 in avr|lis) guard_p1 "$2" ;; esac
+           rewire_site "$2" ;;                  # re-apply a site's whole control plane (rotator cutover)
     host-exporter) provision_host_exporter ;;   # just the VM exporter (prompts once for sudo)
     host-agent)    provision_host_agent ;;      # just the VM's Wazuh agent (prompts once for sudo)
-    *)    echo "usage: $0 core | site <name> | bft <site> | api-image | acls <site> | host-exporter | host-agent" >&2; exit 1 ;;
+    *)    echo "usage: $0 core | site <name> | bft <site> | api-image | acls <site> | rewire <site> | host-exporter | host-agent" >&2; exit 1 ;;
 esac

@@ -36,15 +36,15 @@ NET=ssle-$SITE
 # STAGED_* a generation brought up but not yet cut over ("" when none)
 # NEXT_NUM / NEXT_OCTET: the next API instance number and host octet to hand out (only ever grow)
 load_state() {
-    if [ -f "$STATE" ]; then
-        # shellcheck disable=SC1090
-        . "$STATE"
-    else
-        # First run: the lab as built by build.sh is generation 1 (role api, api-01/api-02 at .21/.22).
-        LIVE_GEN=1; LIVE_ROLE=api; LIVE_APIS="api-01 api-02"
-        STAGED_GEN=""; STAGED_ROLE=""; STAGED_APIS=""
-        NEXT_NUM=3; NEXT_OCTET=23
-    fi
+    # Defaults = the lab as built by build.sh: generation 1 (role api, api-01/api-02 at .21/.22). Set
+    # first so a state file written by an older version (missing a field) still leaves every var defined.
+    LIVE_GEN=1; LIVE_ROLE=api; LIVE_APIS="api-01 api-02"
+    STAGED_GEN=""; STAGED_ROLE=""; STAGED_APIS=""
+    RETIRED_GEN=""; RETIRED_ROLE=""; RETIRED_APIS=""
+    NEXT_NUM=3; NEXT_OCTET=23
+    # shellcheck disable=SC1090
+    [ -f "$STATE" ] && . "$STATE"
+    return 0
 }
 
 save_state() {
@@ -56,6 +56,9 @@ LIVE_APIS="$LIVE_APIS"
 STAGED_GEN=$STAGED_GEN
 STAGED_ROLE=$STAGED_ROLE
 STAGED_APIS="$STAGED_APIS"
+RETIRED_GEN=$RETIRED_GEN
+RETIRED_ROLE=$RETIRED_ROLE
+RETIRED_APIS="$RETIRED_APIS"
 NEXT_NUM=$NEXT_NUM
 NEXT_OCTET=$NEXT_OCTET
 EOF
@@ -156,6 +159,65 @@ ENV
     echo "== next: cut nginx over to $STAGED_APIS, then retire generation $LIVE_GEN."
 }
 
+# --- cut nginx over to the staged generation ------------------------------------------------------
+cutover() {
+    load_state
+    [ -n "$STAGED_APIS" ] || { echo "nothing staged to cut over (run: $0 up)" >&2; exit 1; }
+    [ -z "$RETIRED_APIS" ] || { echo "generation $RETIRED_GEN ($RETIRED_APIS) still needs teardown first" >&2; exit 1; }
+    echo "== cutover: nginx $LIVE_APIS -> $STAGED_APIS (generation $STAGED_GEN)"
+
+    # 1. instances.conf reflects the LIVE generation: drop the old generation's api lines (its containers
+    #    stay as stopped evidence after teardown) and leave a dated comment for the audit trail.
+    local a
+    for a in $LIVE_APIS; do
+        sed -i -E "/^opo[[:space:]]+$a[[:space:]]+api[[:space:]]/d" "$INSTANCES_CONF"
+    done
+    echo "# opo: generation $LIVE_GEN retired $(date -u +%FT%TZ), kept as stopped evidence: $LIVE_APIS" >> "$INSTANCES_CONF"
+
+    # 2. regenerate the control plane from instances.conf. provision_lb does a GRACEFUL nginx reload, so
+    #    in-flight requests finish on the old workers while new ones go to the staged pair: ~no failures.
+    echo "-- re-applying the control plane (build.sh rewire opo): nginx graceful reload + prom + firewall + agents"
+    "$REPO/scripts/build.sh" rewire "$SITE" > /dev/null
+    echo "-- nginx upstream is now:"
+    incus exec lb-02 --project "$SITE" -- sh -c 'awk "/upstream ssle_api/{p=1} p; /}/{if(p)exit}" /etc/nginx/sites-available/ssle' | sed 's/^/     /'
+
+    # 3. promote: staged becomes live; remember the old generation for teardown
+    RETIRED_GEN=$LIVE_GEN; RETIRED_ROLE=$LIVE_ROLE; RETIRED_APIS="$LIVE_APIS"
+    LIVE_GEN=$STAGED_GEN; LIVE_ROLE=$STAGED_ROLE; LIVE_APIS="$STAGED_APIS"
+    STAGED_GEN=""; STAGED_ROLE=""; STAGED_APIS=""
+    save_state
+    echo "== cutover done: generation $LIVE_GEN ($LIVE_APIS) is now LIVE."
+    echo "== generation $RETIRED_GEN ($RETIRED_APIS, role $RETIRED_ROLE) still RUNS but receives no traffic."
+    echo "== next: $0 teardown   (stop it, drop its DB role, evict its connections)"
+}
+
+# --- retire the old generation --------------------------------------------------------------------
+teardown() {
+    load_state
+    [ -n "$RETIRED_APIS" ] || { echo "nothing retired to tear down (run: $0 cutover first)" >&2; exit 1; }
+    echo "== teardown of generation $RETIRED_GEN ($RETIRED_APIS, role $RETIRED_ROLE)"
+
+    # 1. kill the credential AND evict live sessions. Dropping the role does NOT disconnect an already-open
+    #    connection (Postgres checks the password only at connect), so terminate its backends first.
+    if [ -n "$RETIRED_ROLE" ]; then
+        echo "-- evicting DB sessions of role $RETIRED_ROLE, then dropping the role"
+        psql_admin -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '$RETIRED_ROLE'" > /dev/null
+        psql_admin -c "DROP ROLE IF EXISTS \"$RETIRED_ROLE\""
+    fi
+
+    # 2. stop (NEVER delete) the old containers: kept as evidence, tagged with when and why.
+    local a
+    for a in $RETIRED_APIS; do
+        incus stop "$a" --project "$SITE" 2>/dev/null || true
+        incus config set "$a" --project "$SITE" user.mtd_retired="gen$RETIRED_GEN retired $(date -u +%FT%TZ)"
+        echo "-- stopped $a (kept as evidence; delete only on request)"
+    done
+
+    RETIRED_GEN=""; RETIRED_ROLE=""; RETIRED_APIS=""
+    save_state
+    echo "== teardown done. Live generation $LIVE_GEN ($LIVE_APIS) only; everything the old generation held is void."
+}
+
 status() {
     load_state
     echo "site $SITE"
@@ -169,7 +231,9 @@ status() {
 }
 
 case "${1:-}" in
-    up)     up ;;
-    status) status ;;
-    *)      echo "usage: $0 up | status" >&2; exit 1 ;;
+    up)       up ;;
+    cutover)  cutover ;;
+    teardown) teardown ;;
+    status)   status ;;
+    *)        echo "usage: $0 up | cutover | teardown | status" >&2; exit 1 ;;
 esac
