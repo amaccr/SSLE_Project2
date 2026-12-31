@@ -157,7 +157,7 @@ provision_db() {
 
     # Who may connect over the network: only the two app roles, only to db ssle, only from the site subnet.
     # Limitation: the whole subnet, not specific IPs (IPs come from DHCP); the firewall narrows it later.
-    local hba line="host ssle api,analytics $subnet scram-sha-256"
+    local hba line="host ssle +api_app,analytics $subnet scram-sha-256"
     hba=$(run_in "$p" "$i" runuser -u postgres -- psql -tAc "SHOW hba_file")
     run_in "$p" "$i" grep -qxF "$line" "$hba" || run_in "$p" "$i" sh -c "echo '$line' >> '$hba'"
 
@@ -233,6 +233,61 @@ UNIT
         env -u PROMETHEUS_MULTIPROC_DIR -u prometheus_multiproc_dir LOG_FILE=/dev/null FLASK_APP=app \
         python3 -m flask seed' | run_in "$p" db-01 runuser -u postgres -- psql -q -v ON_ERROR_STOP=1 -d ssle
     echo "instance $i: api ready"
+}
+
+# --- Golden API image (Project 2, MTD) ---------------------------------------------------------------
+# The clean image the rotator launches every new API generation from. It carries the packages, the app
+# code and the systemd unit, but DELIBERATELY NOT /etc/ssle-api.env (the secrets) and NOT /var/ossec (a
+# Wazuh agent identity): a new generation must receive FRESH secrets, or rotation would just hand it the
+# stolen ones; and each container must enrol its own agent, or every generation shares one SIEM identity.
+# Built from a clean base (not by cloning a live api), so those two never exist in it in the first place.
+# Rebuild after changing apps/api/app.py:  ./scripts/build.sh api-image
+API_IMAGE_ALIAS=ssle-api-base
+build_api_image() {
+    local tmp=ssle-api-image-build
+    incus info "$tmp" > /dev/null 2>&1 && incus delete --force "$tmp"
+    incus launch "$IMAGE" "$tmp" --storage wazuh > /dev/null
+    echo "api image: building in $tmp"
+    for _ in $(seq 60); do
+        incus exec "$tmp" --cwd /tmp -- getent hosts archive.ubuntu.com > /dev/null 2>&1 && break
+        sleep 1
+    done
+    incus exec "$tmp" --cwd /tmp -- apt-get -qq update
+    incus exec "$tmp" --cwd /tmp -- env DEBIAN_FRONTEND=noninteractive \
+        apt-get -o DPkg::Lock::Timeout=120 -qq install -y \
+        gunicorn python3-flask python3-psycopg2 python3-prometheus-client > /dev/null
+    incus exec "$tmp" -- sh -c 'id ssle > /dev/null 2>&1 || useradd --system --no-create-home ssle'
+    incus exec "$tmp" -- mkdir -p /opt/ssle-api
+    incus file push "$REPO/apps/api/app.py" "$REPO/apps/api/gunicorn.conf.py" "$tmp/opt/ssle-api/"
+    # Same unit as provision_api (kept in step by hand; a code change needs an image rebuild anyway).
+    incus exec "$tmp" -- sh -c 'cat > /etc/systemd/system/ssle-api.service' <<'UNIT'
+[Unit]
+Description=SSLE sensor portal API
+After=network-online.target
+
+[Service]
+User=ssle
+EnvironmentFile=/etc/ssle-api.env
+WorkingDirectory=/opt/ssle-api
+RuntimeDirectory=ssle-api-metrics
+LogsDirectory=ssle
+ExecStart=/usr/bin/gunicorn -c gunicorn.conf.py app:app
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    # Enabled but not started: with no env file yet it would only fail-loop. The rotator writes the fresh
+    # /etc/ssle-api.env, then starts it.
+    incus exec "$tmp" -- systemctl enable ssle-api > /dev/null 2>&1
+    incus exec "$tmp" -- apt-get clean
+    # Belt and braces: guarantee no secrets and no agent identity ever leave in the image.
+    incus exec "$tmp" -- rm -rf /etc/ssle-api.env /var/log/ssle /var/ossec
+    incus stop "$tmp"
+    incus image alias delete "$API_IMAGE_ALIAS" > /dev/null 2>&1 || true
+    incus publish "$tmp" --alias "$API_IMAGE_ALIAS" > /dev/null
+    incus delete "$tmp"
+    echo "api image: published $API_IMAGE_ALIAS"
 }
 
 # --- BFT replicas (Project 2) ------------------------------------------------------------------------
@@ -1124,7 +1179,11 @@ case "${1:-}" in
     bft)  # only the replicas' code and configuration (a few seconds; keeps their executed log)
           read -r _ bft_prefix _ < <(site_info "${2:?usage: $0 bft <site>}")
           while read -r id inst _ <&4; do provision_bft "$2" "$inst" "$id" "$bft_prefix"; done 4< <(bft_instances "$2") ;;
+    api-image)     build_api_image ;;          # (re)build the golden API image for the MTD rotator
+    acls)  [ -n "${2:-}" ] || { echo "usage: $0 acls <site>" >&2; exit 1; }
+           case $2 in avr|lis) guard_p1 "$2" ;; esac
+           ensure_acls "$2" ;;                  # re-apply a site's firewall from instances.conf (rotator)
     host-exporter) provision_host_exporter ;;   # just the VM exporter (prompts once for sudo)
     host-agent)    provision_host_agent ;;      # just the VM's Wazuh agent (prompts once for sudo)
-    *)    echo "usage: $0 core | site <name> | bft <site> | host-exporter | host-agent" >&2; exit 1 ;;
+    *)    echo "usage: $0 core | site <name> | bft <site> | api-image | acls <site> | host-exporter | host-agent" >&2; exit 1 ;;
 esac

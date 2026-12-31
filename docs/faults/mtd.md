@@ -20,6 +20,37 @@ API pair from a clean image, gives each generation a new DB role, DB password an
 nginx to the new pair, then stops the old one and drops the old DB role. Everything the attacker stole
 expires, while the service keeps answering.
 
+## Step 2 — manual rotation (opo, in progress)
+
+### Golden image `ssle-api-base` (done 31 Dec)
+`./scripts/build.sh api-image` builds it from a clean Ubuntu base (not by cloning a live api): packages
+(gunicorn, flask, psycopg2, prometheus_client) + `app.py` + the systemd unit, and deliberately **no**
+`/etc/ssle-api.env` and **no** `/var/ossec`. So a new generation must be given fresh secrets (or rotation
+would just re-issue the stolen ones) and must enrol its own Wazuh agent (or every generation shares one
+SIEM identity). Verified on a throwaway launch: code + unit present, secrets + agent absent, unit enabled
+but not started until the rotator writes the env. 197 MiB. Rebuild after editing `app.py`.
+
+### DB roles: a group role per generation (done 31 Dec)
+`schema.sql` now has a `NOLOGIN` group role `api_app` that holds the API's privileges; every login role is
+a member and inherits them, and `pg_hba` admits `+api_app`. So each generation is a fresh login role
+created `IN ROLE api_app` (inherits the grants, matches `pg_hba` automatically) and is removed with a
+single `DROP ROLE`, no re-granting. Generation 1's role `api` was made a member and its direct grants
+revoked, so it now works exactly like every rotated generation. Applied live to `db-01.opo`; generation 1
+kept serving throughout (verified: `api` still has SELECT/INSERT on readings, UPDATE on login_state, and
+SELECT-but-not-INSERT on users, all via the group).
+
+### Rotator — bring-up half (`scripts/rotate.sh up`, done 31 Dec)
+Brings up the next generation in parallel, no traffic yet: creates a new `api_gN` role with a fresh
+password, launches the next two API numbers (never reused) from the golden image, writes each a fresh
+`SECRET_KEY` + the new DB credentials into its env, re-applies the firewall from `instances.conf`
+(`build.sh acls opo`, which never touches nginx), and health-checks the pair — `/health` plus a real
+operator `/login` that exercises the new DB role end to end. State in `config/rotation-opo.env` (role
+names only, never the secrets). First run: generation 1 (`api`, api-01/02) → generation 2 (`api_g2`,
+api-03/04 at .23/.24). Verified gen 2 healthy and serving nothing, gen 1 undisrupted, and gen 2's
+`SECRET_KEY`/role differ from the stolen ones — so the attacker's foothold is already void on gen 2,
+pending cutover. Gotcha fixed: the image enables the unit, so a new container fail-loops `ssle-api` at
+boot (no env yet) and hits systemd's start limit; the rotator `reset-failed`s before starting.
+
 ## Threat model (recap from the plan)
 The attacker controls bob's password, a shell on an API with all its secrets, and the outside network.
 They do **not** control the VM, Incus, the rotator, `db-01` or the build image. `/report` stays
