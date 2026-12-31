@@ -1,0 +1,67 @@
+# Fault 2: a stolen foothold and credentials (Moving Target Defense)
+
+Working notes. Numbers are from real runs on site opo; the date is given with each table.
+
+## Threat and relevance
+In Project 1 the APT reused a stolen password, got a shell on an API through the vulnerable `/report`
+endpoint, and from that shell read the API's secrets out of the process environment: `DB_PASSWORD` and
+`SECRET_KEY`. Project 1 detected the chain and called a human, but did nothing to the foothold itself.
+
+A real APT is valued by how long the foothold lives. Once the attacker holds these three things, the
+breach outlives the intrusion:
+
+- **the shell** — code execution on an API container, usable until that process dies;
+- **`DB_PASSWORD`** — a direct line to `db-01`, no shell needed, from any host the firewall lets reach it;
+- **`SECRET_KEY`** — the key that signs Flask session cookies. With it the attacker mints a valid session
+  for any user (e.g. the operator `alice`) offline, without a password and without `/login`.
+
+**Moving Target Defense:** instead of cleaning the compromised host, replace it. A rotator starts a fresh
+API pair from a clean image, gives each generation a new DB role, DB password and `SECRET_KEY`, switches
+nginx to the new pair, then stops the old one and drops the old DB role. Everything the attacker stole
+expires, while the service keeps answering.
+
+## Threat model (recap from the plan)
+The attacker controls bob's password, a shell on an API with all its secrets, and the outside network.
+They do **not** control the VM, Incus, the rotator, `db-01` or the build image. `/report` stays
+vulnerable: re-entry is explicitly *not* prevented, only made worthless by expiry (see step 4).
+
+## Step 1 — baseline: the foothold is durable without rotation (opo, DATE pending)
+Goal: prove that, with no rotation, all three footholds keep working indefinitely. This is the control
+case; step 2 shows rotation breaking the same three.
+
+Setup needed for opo (the Project 1 script targeted avr):
+- `apt_chain.py` must pivot to `db-01.opo.pt.ssle`, not avr (firewall + DNS), and hit `lb-02`
+  (public `192.168.100.11`).
+- A small helper forges a Flask session cookie from a stolen `SECRET_KEY`, to demonstrate the third
+  foothold (the Project 1 chain captured `SECRET_KEY` but never used it).
+
+Demonstrations:
+1. Run the APT chain against opo. Confirm the reverse shell connects and stays up (foothold 1).
+2. From the shell, read `DB_PASSWORD` and `SECRET_KEY` from `/proc/self/environ`, then connect to
+   `db-01.opo` with the stolen password and read the `users` table (foothold 2).
+3. Forge a `session` cookie for `alice` with the stolen `SECRET_KEY`; send it to a login-required
+   endpoint through `lb-02` and get `200`, not `401` — an operator session with no password (foothold 3).
+4. Wait / re-use the same three a few minutes later: all still work, because nothing rotates.
+
+Results (31 Dec 2026, opo, no rotation):
+
+| Foothold | How it was exercised | Result |
+|---|---|---|
+| 1 — shell | APT chain injects a reverse shell via `/report`; lands on `api-01` (10.10.3.21) as user `ssle` | works |
+| 2 — `DB_PASSWORD` | over the shell, `psycopg2` connects to `db-01.opo` (10.10.3.41) as `api`, dumps `users` | works |
+| 3 — `SECRET_KEY` cookie | `forge_cookie.py` mints an `alice` session offline; `/readings` via `lb-02` returns 200 (vs 401 with no cookie) | works |
+
+Durability with no rotation: the stolen DB password is still accepted minutes later, and the forged
+cookie keeps returning 200 (Flask sessions are non-permanent, so there is no max-age expiry; only a
+`SECRET_KEY` change invalidates it). **Baseline foothold lifetime is unbounded** — this is the "before"
+that step 2 is measured against. Evidence: `images/mtd/baseline_apt_transcript.txt`,
+`images/mtd/baseline_foothold3_and_durability.txt`.
+
+Tooling prepared for opo: `apt_chain.py` gained `--db-host` (pivot to `db-01.opo.pt.ssle`); new
+`scripts/forge_cookie.py` reproduces Flask's cookie signing with the standard library only (verified
+byte-for-byte against real Flask), so foothold 3 can be forged offline from a captured key.
+
+Observed fragility (not part of the attack): on a VM reboot, nginx on `lb-02` fails to start because it
+resolves its `upstream` names at load time and the API backends/DNS are not up yet (`host not found in
+upstream`). A restart once DNS is ready fixes it. This is the same load-time name resolution that forces
+an nginx reload during rotation.

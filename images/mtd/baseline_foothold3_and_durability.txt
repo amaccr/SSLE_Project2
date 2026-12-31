@@ -1,0 +1,24 @@
+# Step 1 baseline -- foothold 3 (forged operator cookie) + durability. opo, 2026-12-31T01:06:19Z
+
+## SECRET_KEY stolen from api-01's process environment (apt_chain.py stage 4):
+   f84f2a2a7a4122b0966f7d05ee69683e34813c5534f5e8da318eb63e440e5f2a
+
+## Forged 'alice' session cookie (scripts/forge_cookie.py, no password, no /login):
+   session=eyJ1c2VyIjoiYWxpY2UifQ.azWqiw.CjR14A5EftG5gsGwSd2MdEbtj7c
+
+## /readings WITHOUT cookie (from attacker-01, through lb-02):
+{"error":"login required"}
+ -> HTTP 401
+## /readings WITH the forged cookie:
+[]
+ -> HTTP 200
+
+## Durability (no rotation happened):
+## - foothold 2: the stolen DB password is still accepted. Tested from the api foothold
+##   (which has psycopg2 + DB reach; the attacker drives it over the shell, as in stage 5):
+     DB login still accepted -> api @ db-01.opo.pt.ssle
+## - foothold 3: the forged cookie above still returns 200 (Flask sessions are non-permanent,
+##   so no max-age expiry; only a SECRET_KEY change invalidates it).
+
+## Baseline result: with no rotation, foothold lifetime is UNBOUNDED -- every stolen credential
+## keeps working until the process/credentials are changed by hand. Step 2 rotates them.
